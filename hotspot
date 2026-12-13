@@ -1,0 +1,608 @@
+#!/bin/bash
+# Hotspot control: live client view, kick/ban/rename devices, separate down/up speed limits, password.
+# Settings live in ~/.hotspot/config and are reapplied by a NetworkManager hook whenever the hotspot comes up. See: hotspot --help
+# Always on: starts with the PC, NetworkManager restarts it after errors, and nothing here leaves it off unless you say "off".
+IF=wlan0 CON=Hotspot IFB=ifb-hotspot  # CON = your NetworkManager hotspot connection name
+SCAN_SECS=30  # how long auto listens for neighbours; longer = catches quiet/intermittent networks too
+SELF=$(realpath "$0")
+CONF_DIR=${HOTSPOT_CONF:-$(getent passwd "${SUDO_USER:-$(id -un)}" | cut -d: -f6)/.hotspot}
+CONF=$CONF_DIR/config
+HOOK=/etc/NetworkManager/dispatcher.d/90-hotspot
+LINK=/sys/class/net/$IF/device/link
+declare -A prx ptx names
+
+usage() { cat <<'EOF'
+Usage: hotspot [command]
+
+  hotspot                     settings menu (arrow keys): everything below
+  hotspot <secs>              live view of connected devices (e.g. hotspot 2; any key or Ctrl+C quits)
+  hotspot list                print the device table once
+  hotspot on | off | restart  turn the hotspot on / off / restart it. Otherwise it stays on: it starts with the PC,
+                              comes back by itself after errors, and Ctrl+C never turns it off
+  hotspot qr                  show SSID, password and a QR code to join
+  hotspot password [new]      change the Wi-Fi password (asks for it if not given)
+  hotspot power <dBm|max>     antenna (transmit) power; max = highest legal on this channel (2.4G: 20, 36-48 and 6G: 23,
+                              149+: 13 dBm). The kernel caps anything higher at that
+  hotspot chip <performance|saving>  chip power: performance = PCIe link and Wi-Fi power saving off (lowest latency)
+  hotspot optimize <speed|range>  speed = 5 GHz, best widest channel; range = best band + channel + width for reach. Both: max power, chip performance
+
+  hotspot ssid <name>         change the network name
+  hotspot hidden <on|off>     hide the network name
+  hotspot security <mixed|wpa3>  mixed = WPA2 + WPA3, every device can join (default); wpa3 = WPA3 only, safer, old devices can't
+  hotspot isolate <on|off>    on = devices only reach the internet, not each other (good for guests)
+  hotspot band <5|2.4|6|auto> [range|speed]   switch band (picks the best channel); one band at a time, the card has one radio.
+                                            6 = Wi-Fi 6E: empty and fast, but only 6E devices see it, WPA3 only (experimental here)
+  hotspot channel <n|auto> [range|speed]    auto scans the current band and picks channel + width:
+                                            range = best channel + width for reach (default), speed = best widest channel
+  hotspot width <20|40|80|auto> [range|speed]  channel width (auto = same as channel auto)
+
+  hotspot rename <dev> <name> give a device your own name (no spaces)
+  hotspot kick <dev>          disconnect a device (it can reconnect right away)
+  hotspot ban <dev>           kick and block a device
+  hotspot unban <dev>         unblock a device
+  hotspot bans                list blocked devices
+
+  hotspot limit down <Mbit|off> [dev]   limit download (hotspot -> device); no dev = whole hotspot
+  hotspot limit up   <Mbit|off> [dev]   limit upload   (device -> hotspot); no dev = whole hotspot
+  hotspot limit off [dev]               remove both limits (no dev = remove every limit)
+  hotspot limits                        show limits
+
+  hotspot edit                open ~/.hotspot/config in your editor, then apply it
+  hotspot apply               reapply ~/.hotspot/config (done automatically when the hotspot starts)
+
+<dev> is the # from the table, a name (yours from rename, or the device's own; the start is enough,
+any case), an IP or a MAC. Names work for offline devices too if they ever connected.
+Examples:
+  hotspot limit down 80          whole hotspot max 80 Mbit/s download
+  hotspot limit up 20            whole hotspot max 20 Mbit/s upload
+  hotspot limit down 10 laptop   only the laptop max 10 Mbit/s download
+  hotspot rename android Phone
+  hotspot ban phone
+
+Everything is saved and survives hotspot restarts and reboots. If the hotspot won't start with a new Wi-Fi
+setting, the old one is put back by itself. Commands that change the network ask for your sudo password themselves.
+EOF
+}
+
+conf() { [[ -r $CONF ]] && grep -v '^#' "$CONF"; }
+# conf_set <key> [line]: drop lines starting with <key>, then append <line>
+conf_init() {
+  mkdir -p "$CONF_DIR"
+  [[ -s $CONF ]] || printf '%s\n' "# hotspot config. Edit by hand, then run: hotspot apply" \
+    "# limit <down|up> <all|MAC> <Mbit/s>" "# ban <MAC>" "# name <MAC> <name>" > "$CONF"
+}
+conf_set() {
+  conf_init
+  { grep -vE "^$1( |$)" "$CONF"; [[ -z $2 ]] || echo "$2"; } > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+  if [[ $SUDO_USER ]]; then chown -R "$SUDO_USER:" "$CONF_DIR"; fi  # if, not &&: a false test must not fail conf_set
+}
+
+# Device name: your rename first, else dnsmasq's DHCP log in the journal (readable by wheel, no sudo needed); journal cached per MAC.
+name_of() {
+  local n=$(conf | awk -v m="$1" '$1=="name" && $2==m {print $3}')
+  [[ $n ]] && { echo "$n"; return; }
+  [[ ${names[$1]} ]] || names[$1]=$(journalctl -t dnsmasq-dhcp -g "DHCPACK.* $1 " -o cat -n 1 -q 2>/dev/null | awk '{print $4}')
+  echo "${names[$1]:-?}"
+}
+hb() { numfmt --to=iec --suffix=B "$1"; }
+stations() { iw dev $IF station dump | awk '/^Station/{print $2}' | sort; }
+ip_of() { ip neigh show dev $IF | awk -v m="$1" '$3==m{print $1; exit}'; }
+# connected now, in the config, or ever got a DHCP lease from the hotspot
+known_macs() {
+  { stations; conf | grep -oE '([0-9a-f]{2}:){5}[0-9a-f]{2}'
+    journalctl -t dnsmasq-dhcp -g DHCPACK -o cat -q 2>/dev/null | awk '{print $3}'; } | sort -u
+}
+
+# <dev> -> MAC: table #, IP or MAC of a connected device, else exact name, else name prefix (case-insensitive)
+resolve() {
+  local a=${1,,} i=0 mac n exact=() prefix=() hits
+  [[ $a =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] && { echo "$a"; return; }
+  for mac in $(stations); do
+    ((++i)); [[ $a == "$i" || $a == "$(ip_of "$mac")" ]] && { echo "$mac"; return; }
+  done
+  for mac in $(known_macs); do
+    n=$(name_of "$mac"); n=${n,,}
+    if [[ $n == "$a" ]]; then exact+=("$mac"); elif [[ $n != "?" && $n == "$a"* ]]; then prefix+=("$mac"); fi
+  done
+  hits=("${exact[@]}"); ((${#hits[@]})) || hits=("${prefix[@]}")
+  ((${#hits[@]} == 1)) && { echo "${hits[0]}"; return; }
+  ((${#hits[@]})) && echo "hotspot: '$1' matches several devices (${hits[*]}), use the # or MAC" >&2 || echo "hotspot: no device matches '$1'" >&2
+  return 1
+}
+
+show_limits() {
+  conf | awk '$1=="limit"' | while read -r _ d who r; do
+    [[ $who == all ]] && w="whole hotspot" || w="$(name_of "$who") ($who)"
+    printf "  %-5s %-36s %s Mbit/s\n" "$d" "$w" "$r"
+  done
+}
+show_bans() { conf | awk '$1=="ban"{print $2}' | while read -r m; do echo "  $(name_of "$m")  $m"; done; }
+
+# ---- Wi-Fi settings (stored in NetworkManager's hotspot connection) ----
+wifi() { nmcli -g "802-11-wireless.$1" con show $CON; }
+is_up() { nmcli -t -f NAME con show --active | grep -qx "$CON"; }
+# change settings, then restart the hotspot if it's running so they take effect. If it won't come up with them, the old
+# ones go back; Ctrl+C can't cut in meanwhile, so it's never left off or stuck on settings that don't work.
+wifi_set() {
+  is_up || { nmcli con modify $CON "$@"; return; }
+  local old=() k v ok=1
+  for ((k = 1; k < $#; k += 2)); do
+    v=$(nmcli -g "${!k}" con show $CON | sed 's/\\\(.\)/\1/g'); [[ $v == 0 ]] && v=  # nmcli rejects channel 0; "" = default
+    old+=("${!k}" "$v"); done
+  nmcli con modify $CON "$@" || return
+  trap '' INT TERM HUP QUIT
+  nmcli -w 45 con up $CON >/dev/null || { ok=
+    echo "hotspot: it didn't come up with that, back on the old settings" >&2
+    nmcli con modify $CON "${old[@]}"; nmcli con up $CON >/dev/null; }
+  trap - INT TERM HUP QUIT
+  [[ $ok ]]
+}
+width_now() { local w=$(wifi channel-width); [[ $w =~ ^[1-9][0-9]*$ ]] && echo "$w" || echo 20; }
+band_name() { case $1 in a) echo "5 GHz" ;; bg) echo "2.4 GHz" ;; 6GHz) echo "6 GHz" ;; *) echo "auto" ;; esac; }
+# "6 at 20 MHz, spans ch 4-8 (2427-2447 MHz)" from the live radio; prints nothing when the hotspot is off
+span() {
+  iw dev $IF info | awk '/^\tchannel/ {c = $9; w = $6; b = c < 3000 ? 2407 : c < 5935 ? 5000 : 5950; e = c < 3000 ? 0 : 10
+    lo = (c - w/2 + e - b) / 5; hi = (c + w/2 - e - b) / 5; if (c < 3000) { lo = lo < 1 ? 1 : lo; hi = hi > 13 ? 13 : hi }
+    printf "%s at %s MHz, spans ch %s (%s-%s MHz)", $2, w, lo == hi ? lo : lo "-" hi, c - w/2, c + w/2}'
+}
+txpower_now() { iw dev $IF info | awk '/txpower/{print int($2)}'; }
+chip_now() { [[ $(cat $LINK/l1_aspm 2>/dev/null) == 0 ]] && echo performance || echo saving; }
+# 6 GHz only allows WPA3 (SAE + protected management frames); elsewhere the security setting from the config
+sec_args() {
+  if [[ $1 == 6GHz ]] || conf | grep -qx 'security wpa3'; then echo 802-11-wireless-security.key-mgmt sae 802-11-wireless-security.pmf required
+  else echo 802-11-wireless-security.key-mgmt wpa-psk 802-11-wireless-security.pmf default; fi
+}
+
+# usable AP channels as "band channel max-dBm", straight from the card and the regulatory domain: skips disabled, no-IR
+# and radar channels (52-144: most cards can't detect radar as an AP). band: bg = 2.4 GHz, a = 5 GHz, 6GHz
+chans() {
+  iw phy "$(< /sys/class/net/$IF/phy80211/name)" info | awk '/^\t+\* [0-9.]+ MHz \[[0-9]+\] \([0-9.]+ dBm\)$/ {
+    gsub(/[][()]/, ""); print ($2 < 3000 ? "bg" : $2 < 5935 ? "a" : "6GHz"), $4, int($5)}'
+}
+# the card can't scan while it's an AP, so the hotspot pauses; Ctrl+C, closing the terminal or a kill still bring it back
+pause_ap() {
+  PAUSED=; is_up || return 0
+  PAUSED=1; trap 'resume_ap; exit 130' INT TERM HUP QUIT
+  nmcli dev disconnect $IF >/dev/null; sleep 1  # disconnect (not con down) so wlan0 doesn't autoconnect elsewhere
+}
+resume_ap() {
+  [[ $PAUSED ]] || return 0
+  trap '' INT TERM HUP QUIT
+  nmcli con up $CON >/dev/null || nmcli dev set $IF autoconnect yes  # if that fails, NetworkManager keeps retrying by itself
+  PAUSED=; trap - INT TERM HUP QUIT
+}
+# neighbour radios as "band channel width signal%", rescanning for SCAN_SECS; signal = average over all rescans (0 when
+# missed), so a network seen once is weighted less than one that's always there. A router's extra SSIDs (guest, mesh...)
+# share its radio: same channel and MAC apart from the first and last byte = one radio. Run between pause_ap and resume_ap.
+scan() {
+  local end=$((SECONDS + SCAN_SECS))
+  while :; do
+    echo "#"; nmcli -t -f BSSID,FREQ,CHAN,BANDWIDTH,SIGNAL dev wifi list ifname $IF --rescan yes | sed 's/\\:/-/g'
+    printf '.' >&2; ((SECONDS < end)) || break; sleep 2  # NM hands back cached results if asked again too soon
+  done | awk -F: '/^#/ {k++; next} {f[$1] = int($2); ch[$1] = $3; w[$1] = int($4); sig[$1] += $5}
+    END {for (b in ch) { s = int(sig[b] / k); if (!s) continue
+           r = (f[b] < 3000 ? "bg" : f[b] < 5935 ? "a" : "6GHz") " " ch[b] " " w[b] " " substr(b, 4, 11); if (s > m[r]) m[r] = s }
+         for (r in m) { split(r, x, " "); print x[1], x[2], x[3], m[r] } }'
+  echo >&2
+}
+# rank <a|bg|6GHz> < scan: "score channel width networks strongest% dBm" for every channel + width the card can use.
+# score = summed signal % of neighbours whose frames land on our main (primary) 20 MHz; half for ones that only overlap
+# the rest of a wide channel (that costs width, not airtime). 2.4 GHz channels whose edges just touch (4 apart) don't
+# overlap, they only leak: there just the part of a neighbour above 50% counts; 40 MHz there = channel + the one 4 above
+# (how NetworkManager sets it). 6 GHz: devices only look for hotspots on the PSC channels (5, 21, 37, ... every 16th),
+# so others get +200.
+rank() {
+  awk -v band=$1 '
+    function slot(c) { return band == "a" ? (c < 149 ? (c - 36) / 4 : 100 + (c - 149) / 4) : (c - 1) / 4 }
+    function blk(c, w) { return int(slot(c) / (w / 20)) }
+    NR == FNR { if ($1 == band) { ch[++k] = $2; pw[$2] = $3 }; next }
+    $1 == band { nc[++n] = $2; nw[n] = $3 ? $3 : 20; ns[n] = $4 }
+    END {
+      for (j = 1; j <= k; j++) for (w = 20; w <= (band == "bg" ? 40 : 80); w *= 2) {
+        c = ch[j]; f = 0
+        if (band == "bg") { if (w > 20 && !((c + 4) in pw)) continue }
+        else { for (x = 1; x <= k; x++) f += blk(ch[x], w) == blk(c, w)
+          if (f < w / 20) continue }  # part of that wide channel is not allowed (e.g. 165 at 40 MHz)
+        s = 0; cnt = 0; mx = 0
+        for (i = 1; i <= n; i++) {
+          if (band == "bg") {  # spans in channel numbers; a 40 MHz neighbour may sit on either side, so count both
+            lo = c - 2; hi = c + 2 + (w > 20) * 4; e = (nw[i] > 20) * 4
+            g = (lo > nc[i] - 2 - e ? lo : nc[i] - 2 - e) - (hi < nc[i] + 2 + e ? hi : nc[i] + 2 + e)  # < 0 overlap, 0 touch
+            v = g < 0 ? ns[i] : g == 0 && ns[i] > 50 ? ns[i] - 50 : 0 }
+          else { m = w > nw[i] ? w : nw[i]
+            v = blk(c, m) != blk(nc[i], m) ? 0 : blk(c, nw[i]) == blk(nc[i], nw[i]) ? ns[i] : ns[i] / 2 }
+          if (v) { s += v; cnt++; if (ns[i] > mx) mx = ns[i] }
+        }
+        if (band == "6GHz" && (c - 5) % 16) s += 200
+        print s, c, w, cnt, mx, pw[c]
+      }
+    }' <(chans) -
+}
+# auto_pick <range|speed> < rank: best "channel width" out of every channel/width the card can do.
+# cost = neighbour score + 10 per dB less power than the strongest channel (149+ is 13 dBm vs 23: +100), and for range
+# each doubling of width costs ~3 dB of reach (+30). range: lowest cost overall. speed: lowest cost at the widest width.
+auto_pick() {
+  awk -v m=$1 '{l[NR] = $0; if ($6 > top) top = $6}
+    END {for (i = 1; i <= NR; i++) {$0 = l[i]; $1 += (top - $6) * 10 + (m == "range") * 30 * log($3 / 20) / log(2); print}}' |
+    sort -n -k1,1 -k3,3n -k2,2n |
+    awk -v m=$1 'NR == 1 {r = $2 " " $3} !($3 in c) {c[$3] = $2}
+      END {if (!NR) exit; if (m == "range") print r; else {w = 20; for (x = 40; x <= 80; x *= 2) if (x in c) w = x; print c[w], w}}'
+}
+# pick <a|bg|6GHz|any> <range|speed> < scan: "band channel width" to use. any = 2.4 + 5 GHz, where 5 GHz gets +90:
+# ~9 dB less reach than 2.4 GHz at the same power (6.6 dB more air loss, more through walls)
+pick() {
+  local r=$(cat) best
+  if [[ $1 == any ]]; then best=$({ rank a <<<"$r" | awk '{$1 += 90; print}'; rank bg <<<"$r"; } | auto_pick "$2")
+  else best=$(rank "$1" <<<"$r" | auto_pick "$2"); fi
+  [[ $best ]] || return 1
+  if [[ $1 == any ]]; then echo "$( ((${best% *} <= 14)) && echo bg || echo a) $best"; else echo "$1 $best"; fi
+}
+# fits <channel> <width> < rank: can the card use that channel at that width
+fits() { awk -v c="$1" -v w="$2" '$2 == c && $3 == w {f = 1} END {exit !f}'; }
+set_channel() {  # <band> <channel> <width>
+  wifi_set 802-11-wireless.band "$1" 802-11-wireless.channel "$2" 802-11-wireless.channel-width "${3}mhz" $(sec_args "$1") || return
+  local now=$(span)
+  echo "$(band_name "$1") channel $2 at $3 MHz${now:+, hotspot restarted, now: $now}"
+  [[ $now && $now != *" at $3 MHz"* ]] && echo "  (narrower than asked: 2.4 GHz may only use 40 MHz while no networks overlap it, an 802.11 rule)"
+  return 0
+}
+signals() { for m in $(stations); do echo "$m $(iw dev $IF station get "$m" | awk '/signal avg/{print $3}')"; done; }
+power_of() { chans | awk -v b="$1" -v c="$2" '$1 == b && $2 == c {print $3}'; }
+# reach <band> <dBm> < signals: roughly what each connected device would get on the new channel (power change, and the
+# ~9 dB between 2.4 and 5/6 GHz from pick), so speed mode can't strand a far device by surprise
+reach() {
+  local from=$(wifi band) p=$(txpower_now) d=0 m s
+  [[ $from == bg && $1 != bg ]] && d=-9; [[ $from != bg && $1 == bg ]] && d=9
+  while read -r m s; do
+    s=$((s + $2 - p + d))
+    echo "  $(name_of "$m"): about $s dBm there$( ((s < -75)) && echo ", weak: it may drop, range mode reaches it better")"
+  done
+}
+# channel_auto [a|bg|6GHz|any] [range|speed]: scan, then set the best channel + width of that band (default: the current
+# one), max legal antenna power and chip on performance
+channel_auto() {
+  local band=${1:-$(wifi band)} r b c w sig
+  [[ $band ]] || { echo "hotspot: band is on auto, pick 2.4 or 5 GHz first" >&2; return 1; }
+  sig=$(signals)  # before the pause drops them
+  echo "scanning nearby networks for ${SCAN_SECS}s (hotspot pauses meanwhile)..."
+  pause_ap; r=$(scan); resume_ap
+  read -r b c w < <(pick "$band" "${2:-range}" <<<"$r") || { echo "hotspot: no usable channel found" >&2; return 1; }
+  [[ $sig ]] && reach "$b" "$(power_of "$b" "$c")" <<<"$sig"
+  set_channel "$b" "$c" "$w" && max_out
+}
+max_out() { conf_set txpower && conf_set chip "chip performance" && root_apply && echo "antenna $(txpower_now) dBm, chip performance"; }
+
+# ---- arrow-key settings menu, same menu as agentcode ----
+run() { "$@" || { read -rsn1 -p "(press a key)" </dev/tty; echo; return; }; sleep 1; }
+ask_mode() { local m; m=$(menu "Auto: what matters more?  (Esc back)" 0 "Max range   best channel + width for reach" "Max speed   widest channel, close range") || return 1; ((m)) && echo speed || echo range; }
+ask() { local v; read -rp "$1" v </dev/tty; echo "$v"; }
+
+channel_menu() (  # a subshell, so Ctrl+C while it scans only cancels this (the hotspot comes back) and the menu stays
+  band=$(wifi band) cur=$(wifi channel) w=$(width_now)
+  [[ $band ]] || { echo "hotspot: band is on auto, pick 2.4 or 5 GHz first" >&2; exit 1; }
+  sig=$(signals)  # before the pause drops them
+  echo "scanning nearby networks for ${SCAN_SECS}s (hotspot pauses meanwhile)..."
+  pause_ap; r=$(scan | rank "$band"); resume_ap
+  items=("Auto: best channel + width right now"); picks=(auto)
+  # each channel at the current width, or 20 MHz where that doesn't fit
+  while read -r s c cw cnt mx p; do
+    ((cw == w)) || { ((cw == 20)) && ! fits "$c" "$w" <<<"$r"; } || continue
+    items+=("$(printf '%-4s %2s MHz  %s dBm  %s%s%s' "$c" "$cw" "$p" "$( ((cnt)) && echo "$cnt networks nearby, strongest $mx%" || echo free)" \
+      "$( [[ $band == 6GHz ]] && (((c - 5) % 16)) && echo "  (not PSC: devices may not find it)")" "$( ((c == cur)) && echo "   <- now")")")
+    picks+=("$c $cw")
+  done <<<"$r"
+  i=$(menu "Channel on $(band_name "$band")  (Esc back)" 0 "${items[@]}") || exit 0
+  if ((i)); then pk=${picks[$i]}
+  else
+    rg=$(auto_pick range <<<"$r") sp=$(auto_pick speed <<<"$r")
+    m=$(menu "Auto: what matters more?  (Esc back)" 0 "Max range   -> channel ${rg% *} at ${rg#* } MHz" \
+      "Max speed   -> channel ${sp% *} at ${sp#* } MHz") || exit 0
+    if ((m)); then pk=$sp; else pk=$rg; fi; auto=1
+  fi
+  [[ $sig ]] && reach $band "$(power_of $band ${pk% *})" <<<"$sig"
+  set_channel $band $pk && { [[ -z $auto ]] || max_out; }
+)
+
+device_menu() {
+  local macs=($(stations)) items=() m i a v
+  clear; table 1 once; rm -f /dev/shm/hotspot.$$; echo
+  ((${#macs[@]})) || { echo "no devices connected" >&2; return 1; }
+  for m in "${macs[@]}"; do items+=("$(printf '%-16s %-15s %s' "$(name_of "$m")" "$(ip_of "$m")" "$m")"); done
+  i=$(menu "Devices  (Esc back)" 0 "${items[@]}") || return 0
+  m=${macs[$i]}
+  a=$(menu "$(name_of "$m") ($m)" 0 "Kick (it can reconnect)" "Ban (kick + block)" "Rename" "Limit download" "Limit upload" "Remove limits") || return 0
+  case $a in
+    0) "$SELF" kick "$m" ;;
+    1) "$SELF" ban "$m" ;;
+    2) "$SELF" rename "$m" "$(ask "New name: ")" ;;
+    3) "$SELF" limit down "$(ask "Download limit in Mbit/s (or off): ")" "$m" ;;
+    4) "$SELF" limit up "$(ask "Upload limit in Mbit/s (or off): ")" "$m" ;;
+    5) "$SELF" limit off "$m" ;;
+  esac
+}
+
+settings() {
+  source ~/mycoder/menu.sh || return 1
+  local i=0 ssid band w nb p t items
+  while :; do
+    clear
+    ssid=$(wifi ssid) band=$(wifi band) w=$(width_now) nb=$(conf | grep -c '^ban ') p=$(conf | awk '$1=="txpower"{print $2}') t=$(txpower_now)
+    items=(
+      "Auto-optimize  speed or range"
+      "Hotspot     $(is_up && echo "ON  (always on: starts with the PC, comes back after errors)" || echo OFF)"
+      "Share       password + QR code to join"
+      "SSID        $ssid"
+      "Password    change"
+      "Hidden      $(wifi hidden)"
+      "Security    $( [[ $(nmcli -g 802-11-wireless-security.key-mgmt con show $CON) == sae ]] && echo "WPA3 only" || echo "WPA2 + WPA3, every device can join")"
+      "Isolation   $( [[ $(wifi ap-isolation) =~ ^(1|yes|true)$ ]] && echo "on: devices only reach the internet" || echo "off: devices can reach each other")"
+      "Band        $(band_name "$band")"
+      "Channel     $(span | grep . || { [[ $band ]] && wifi channel || echo auto; })"
+      "Width       $w MHz"
+      "Antenna     ${t:-?} dBm ($( [[ $p ]] && echo "set to $p dBm" || echo "max legal on this channel"))"
+      "Chip power  $(chip_now)"
+      "Devices     $(stations | wc -l) connected: kick, ban, rename, limit"
+      "Banned      $nb: unban"
+      "Limits      whole hotspot: $(conf | awk '$1=="limit" && $3=="all"{printf "%s %s Mbit/s  ", $2, $4}' | grep . || echo none)"
+      "Quit")
+    i=$(menu "Hotspot settings  (↑↓ move, Enter pick, Esc quit)" "$i" "${items[@]}") || return 0
+    case ${items[$i]%% *} in
+      Auto-optimize) local o; o=$(menu "Auto-optimize: what matters?  (Esc back)" 0 "Speed   scans ${SCAN_SECS}s, 5 GHz best widest channel, max power, chip performance" \
+           "Range   scans ${SCAN_SECS}s, picks best band + channel + width for reach, max power, chip performance") &&
+           run "$SELF" optimize "$( ((o)) && echo range || echo speed)" ;;
+      Hotspot) if is_up; then local y; y=$(menu "Turn the hotspot off? Devices lose internet until you turn it on again  (Esc back)" 0 \
+             "No, keep it on" "Yes, turn it off") && ((y)) && run "$SELF" off; else run "$SELF" on; fi ;;
+      Share) "$SELF" qr; read -rsn1 -p "(press a key)" </dev/tty ;;
+      SSID) run "$SELF" ssid "$(ask "New SSID (empty = keep): ")" ;;
+      Password) run "$SELF" password ;;
+      Hidden) if [[ $(wifi hidden) == yes ]]; then run "$SELF" hidden off; else run "$SELF" hidden on; fi ;;
+      Security) local x; x=$(menu "Security  (Esc back)" 0 "WPA2 + WPA3  every device can join, newer ones use WPA3 (default)" \
+           "WPA3 only    safer, old devices can't join") && run "$SELF" security "$( ((x)) && echo wpa3 || echo mixed)" ;;
+      Isolation) if [[ $(wifi ap-isolation) =~ ^(1|yes|true)$ ]]; then run "$SELF" isolate off; else run "$SELF" isolate on; fi ;;
+      Band) local b m; b=$(menu "Band  (Esc back)" 0 "5 GHz      fast, shorter range" "2.4 GHz    slower, longer range, more crowded" \
+           "6 GHz      Wi-Fi 6E: empty band, fast, shortest range; only 6E devices see it, WPA3 only (experimental on this card)" \
+           "Both/auto  most cards can only send on one band at a time, so NetworkManager picks one") &&
+           case $b in
+             0) m=$(ask_mode) && run "$SELF" band 5 "$m" ;;
+             1) run "$SELF" band 2.4 ;;
+             2) m=$(ask_mode) && run "$SELF" band 6 "$m" ;;
+             3) run "$SELF" band auto ;;
+           esac ;;
+      Channel) run channel_menu ;;
+      Width) local x m; x=$(menu "Width  (Esc back)" 0 "Auto: pick best channel + width" "20 MHz  slowest, most robust" \
+           "40 MHz  on 2.4 GHz only while no networks overlap it (falls back to 20 by itself)" "80 MHz  fastest, 5 and 6 GHz only") &&
+           if ((x)); then run "$SELF" width "$(echo auto 20 40 80 | cut -d' ' -f$((x + 1)))"
+           else m=$(ask_mode) && run "$SELF" width auto "$m"; fi ;;
+      Antenna) local x; x=$(menu "Antenna power  (Esc back)" 0 "Max (highest legal on this channel)" \
+           "Set dBm (lower = shorter range, less interference; the kernel caps it at the legal max)") &&
+           if ((x)); then run "$SELF" power "$(ask "dBm (1-30): ")"; else run "$SELF" power max; fi ;;
+      Chip) local x; x=$(menu "Chip power  (Esc back)" 0 "Performance  link power saving off, lowest latency, uses a bit more power" \
+           "Saving       link power saving on, a bit more latency (Linux default)") &&
+           run "$SELF" chip "$( ((x)) && echo saving || echo performance)" ;;
+      Devices) run device_menu ;;
+      Banned) local bm=($(conf | awk '$1=="ban"{print $2}')) l=() m j
+         ((${#bm[@]})) || { echo "no banned devices"; sleep 1; continue; }
+         for m in "${bm[@]}"; do l+=("$(name_of "$m")  $m"); done
+         j=$(menu "Unban which?  (Esc back)" 0 "${l[@]}") && run "$SELF" unban "${bm[$j]}" ;;
+      Limits) local y; y=$(menu "Whole-hotspot limits  (Esc back)" 0 "Download limit" "Upload limit" "Remove all limits (devices too)") &&
+           case $y in
+             0) run "$SELF" limit down "$(ask "Mbit/s (or off): ")" ;;
+             1) run "$SELF" limit up "$(ask "Mbit/s (or off): ")" ;;
+             2) run "$SELF" limit off ;;
+           esac ;;
+      Quit) return 0 ;;
+    esac
+  done
+}
+
+table() {
+  local INT=$1 once=$2
+  while :; do
+    # fill the journal name cache here (not in the pipeline subshell) so it survives between refreshes
+    for mac in $(stations); do name_of "$mac" >/dev/null; done
+    out=$(
+      printf "%-2s %-17s %-15s %-16s %7s %10s %10s %10s %10s %9s %9s\n" "#" MAC IP NAME SIGNAL LINK-DOWN LINK-UP DOWN-NOW UP-NOW DOWN-TOT UP-TOT
+      iw dev $IF station dump | awk '
+        /^Station/ {mac=$2}
+        /rx bytes/ {rx[mac]=$3}
+        /tx bytes/ {tx[mac]=$3}
+        /^\tsignal:/ {sig[mac]=$2}
+        /tx bitrate/ {tr[mac]=$3}
+        /rx bitrate/ {rr[mac]=$3}
+        END {for (m in rx) print m, rx[m], tx[m], sig[m], tr[m], rr[m]}' | sort | {
+      td=0 tu=0 trx=0 ttx=0 n=0
+      while read -r mac rx tx sig tr rr; do
+        ip=$(ip_of "$mac")
+        # station tx = what the PC sends to the device = device's download
+        down=$(( (tx - ${ptx[$mac]:-$tx}) * 8 / INT / 1000 )); up=$(( (rx - ${prx[$mac]:-$rx}) * 8 / INT / 1000 ))
+        td=$((td + down)); tu=$((tu + up)); trx=$((trx + rx)); ttx=$((ttx + tx))
+        echo "$mac $rx $tx" >&3
+        printf "%-2s %-17s %-15s %-16s %4sdBm %6sMb/s %6sMb/s %6sKb/s %6sKb/s %9s %9s\n" \
+          $((++n)) "$mac" "${ip:--}" "$(name_of "$mac")" "$sig" "$tr" "$rr" "$down" "$up" "$(hb $tx)" "$(hb $rx)"
+      done
+      printf "%-2s %-17s %-15s %-16s %7s %10s %10s %6sKb/s %6sKb/s %9s %9s\n" \
+        "" TOTAL "" "" "" "" "" "$td" "$tu" "$(hb $ttx)" "$(hb $trx)"
+      } 3>/dev/shm/hotspot.$$
+    )
+    while read -r m r t; do prx[$m]=$r; ptx[$m]=$t; done </dev/shm/hotspot.$$
+    [[ $once ]] || clear
+    echo "$CON  $(span | grep . || echo OFF)"; echo; echo "$out"
+    l=$(show_limits); [[ $l ]] && { echo; echo "Limits:"; echo "$l"; }
+    b=$(show_bans); [[ $b ]] && { echo; echo "Banned:"; echo "$b"; }
+    [[ $once ]] && return
+    read -rsn1 -t "$INT" </dev/tty && return
+  done
+}
+
+# shape <down|up> <dst_mac|src_mac> <dev>: HTB tree from the config's limits, fq_codel in every class for low latency
+shape() {
+  local dir=$1 key=$2 dev=$3 g n=10 mac r b
+  conf | grep -q "^limit $dir " || return 0
+  g=$(conf | awk -v d=$dir '$1=="limit" && $2==d && $3=="all" {print $4}'); g=${g:-10000}
+  # stab overhead -54: count roughly TCP payload instead of Ethernet+IP+TCP headers, so speed tests read close to the set limit
+  # burst = 10 ms of traffic so timer jitter doesn't push the real rate under the limit
+  b=$(awk -v r="$g" 'BEGIN{print int(r * 1250) + 3000}')
+  tc qdisc add dev $dev root handle 1: stab overhead -54 htb default 2 &&
+  tc class add dev $dev parent 1: classid 1:1 htb rate ${g}mbit burst $b cburst $b quantum 60000 &&
+  tc class add dev $dev parent 1:1 classid 1:2 htb rate ${g}mbit burst $b cburst $b quantum 60000 &&
+  tc qdisc add dev $dev parent 1:2 fq_codel || return 1
+  while read -r mac r; do
+    r=$(awk -v a="$r" -v b="$g" 'BEGIN{print (a<b ? a : b)}'); b=$(awk -v r="$r" 'BEGIN{print int(r * 1250) + 3000}')
+    tc class add dev $dev parent 1:1 classid 1:$n htb rate ${r}mbit burst $b cburst $b quantum 60000
+    tc qdisc add dev $dev parent 1:$n fq_codel
+    tc filter add dev $dev parent 1: protocol all prio 1 flower $key $mac classid 1:$n
+    ((n++))
+  done < <(conf | awk -v d=$dir '$1=="limit" && $2==d && $3!="all" {print $3, $4}')
+}
+
+# reapply the whole config from scratch (root); also (re)installs the NetworkManager hook that runs this on hotspot start
+apply() {
+  local want bans
+  want="#!/bin/sh
+# installed by $SELF: reapply hotspot limits/bans whenever the hotspot comes up
+[ \"\$CONNECTION_ID\" = \"$CON\" ] && [ \"\$2\" = up ] || exit 0
+HOTSPOT_CONF=$CONF_DIR exec $SELF apply"
+  [[ $(cat $HOOK 2>/dev/null) == "$want" ]] || { echo "$want" > $HOOK && chmod 755 $HOOK; }
+
+  tc qdisc del dev $IF root 2>/dev/null; tc qdisc del dev $IF ingress 2>/dev/null; tc qdisc del dev $IF clsact 2>/dev/null
+  ip link del $IFB 2>/dev/null
+  shape down dst_mac $IF
+  # upload arrives on wlan0's ingress, which can't be shaped directly: redirect it to an ifb device and shape that
+  if conf | grep -q '^limit up '; then
+    ip link add $IFB type ifb && ip link set $IFB up &&
+    tc qdisc add dev $IF handle ffff: ingress &&
+    tc filter add dev $IF parent ffff: protocol all matchall action mirred egress redirect dev $IFB &&
+    shape up src_mac $IFB
+  fi
+
+  local p=$(conf | awk '$1=="txpower"{print $2}') c=$(conf | awk '$1=="chip"{print $2}')
+  # the kernel caps either at the channel's legal max; auto = that max
+  if [[ $p ]]; then iw dev $IF set txpower limit $((p * 100)); else iw dev $IF set txpower auto; fi 2>/dev/null
+  # chip power: PCIe L1 link power saving + Wi-Fi power save; not set = leave the Linux defaults alone
+  [[ $c ]] && { echo $([[ $c == saving ]] && echo 1 || echo 0) > $LINK/l1_aspm
+    iw dev $IF set power_save $([[ $c == saving ]] && echo on || echo off) 2>/dev/null; }
+  nft delete table netdev hotspot 2>/dev/null
+  bans=$(conf | awk '$1=="ban"{printf "%s%s", s, $2; s=", "}')
+  [[ $bans ]] && nft -f - <<EOF
+table netdev hotspot {
+  set banned { type ether_addr; elements = { $bans }; }
+  chain in { type filter hook ingress device "$IF" priority 0; ether saddr @banned drop; }
+}
+EOF
+  for m in $(conf | awk '$1=="ban"{print $2}'); do iw dev $IF station del "$m" 2>/dev/null; done
+  return 0
+}
+root_apply() { if [[ $EUID -eq 0 ]]; then apply; else sudo "$SELF" apply; fi; }
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0  # sourced (by ~/.hotspot/test): only define the functions
+
+case $1 in kick|password|apply) [[ $EUID -eq 0 ]] || exec sudo "$SELF" "$@" ;; esac
+
+case $1 in
+  -h|--help|help) usage ;;
+  ''|-settings|--settings|settings|-s) settings ;;
+  [0-9]*) trap 'rm -f /dev/shm/hotspot.$$; exit' INT TERM EXIT; table "$1" ;;
+  list|ls) trap 'rm -f /dev/shm/hotspot.$$' EXIT; table 1 once ;;
+  on) if ! systemctl -q is-active NetworkManager; then  # Miracast (miraclecast) stops NetworkManager to take the one radio and never restarts it
+        echo "NetworkManager is stopped (Miracast took the Wi-Fi card): ending Miracast and starting it again, needs sudo"
+        sudo sh -c 'pkill miracle-; sleep 1; pkill -f "^[^ ]*wpa_supplicant .*/run/miracle"; systemctl start NetworkManager' &&
+          nm-online -qs -t 30 || { echo "NetworkManager did not start: systemctl status NetworkManager"; exit 1; }
+      fi
+      nmcli con modify $CON connection.autoconnect yes connection.autoconnect-retries 0  # 0 = NetworkManager never stops retrying
+      if is_up; then echo "hotspot is already on"; else nmcli con up $CON; fi ;;
+  off) nmcli con down $CON && echo "hotspot off until 'hotspot on' or the next PC start" ;;
+  restart) nmcli con up $CON >/dev/null && echo "hotspot restarted" ;;  # up on a running connection restarts it, no gap to get stuck in
+  qr) nmcli dev wifi show-password ifname $IF ;;
+  password)
+    pw=$2
+    if [[ -z $pw ]]; then
+      read -rsp "New password: " pw; echo; read -rsp "Again: " pw2; echo
+      [[ $pw == "$pw2" ]] || { echo "hotspot: passwords don't match" >&2; exit 1; }
+    fi
+    ((${#pw} >= 8 && ${#pw} <= 63)) || { echo "hotspot: password must be 8-63 characters" >&2; exit 1; }
+    # saved in NetworkManager's connection file, so it sticks; reconnecting devices need the new one
+    nmcli con modify $CON wifi-sec.psk "$pw" && nmcli con up $CON >/dev/null && echo "password changed, hotspot restarted" ;;
+  rename)
+    [[ $2 && $3 ]] || { usage; exit 1; }
+    [[ $3 =~ ^[^[:space:]]+$ ]] || { echo "hotspot: name can't contain spaces" >&2; exit 1; }
+    mac=$(resolve "$2") || exit 1
+    conf_set "name $mac" "name $mac $3" && echo "$mac is now $3" ;;
+  kick)
+    [[ $2 ]] || { usage; exit 1; }
+    mac=$(resolve "$2") || exit 1
+    iw dev $IF station del "$mac" && echo "kicked $(name_of "$mac") ($mac)" ;;
+  ban|unban)
+    [[ $2 ]] || { usage; exit 1; }
+    mac=$(resolve "$2") || exit 1
+    if [[ $1 == ban ]]; then conf_set "ban $mac" "ban $mac"; else
+      conf | grep -q "^ban $mac$" || { echo "hotspot: $(name_of "$mac") ($mac) is not banned" >&2; exit 1; }
+      conf_set "ban $mac"; fi
+    root_apply && echo "${1}ned $(name_of "$mac") ($mac)" ;;
+  bans) b=$(show_bans); echo "${b:-no banned devices}" ;;
+  limits) l=$(show_limits); echo "${l:-no limits}" ;;
+  limit)
+    if [[ $2 == off ]]; then
+      if [[ $3 ]]; then mac=$(resolve "$3") || exit 1; conf_set "limit (down|up) $mac"; w="$(name_of "$mac") ($mac)"
+      else conf_set "limit"; w="whole hotspot and all devices"; fi
+      root_apply && echo "limits removed for $w"
+    else
+      [[ $2 == down || $2 == up ]] || { usage; exit 1; }
+      [[ $3 == off ]] || { [[ $3 =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v r="$3" 'BEGIN{exit !(r > 0)}'; } ||
+        { echo "hotspot: speed must be a number in Mbit/s above 0, or 'off'" >&2; exit 1; }
+      who=all w="whole hotspot"
+      [[ $4 && $4 != all ]] && { who=$(resolve "$4") || exit 1; w="$(name_of "$who") ($who)"; }
+      if [[ $3 == off ]]; then conf_set "limit $2 $who"; else conf_set "limit $2 $who" "limit $2 $who $3"; fi
+      root_apply && { [[ $3 == off ]] && echo "$2 limit removed for $w" || echo "$2 limited to $3 Mbit/s for $w"; }
+    fi ;;
+  power)
+    case $2 in max|auto) conf_set txpower ;;
+      *) [[ $2 =~ ^[0-9]+$ ]] && (($2 >= 1 && $2 <= 30)) || { echo "hotspot: power must be 1-30 dBm or max" >&2; exit 1; }
+         conf_set txpower "txpower $2" ;;
+    esac
+    root_apply && { t=$(txpower_now)
+      echo "antenna power now ${t:-?} dBm$( [[ $t && $2 =~ ^[0-9]+$ ]] && (($2 > t)) && echo ": the legal max on this channel, the kernel won't go higher")"; } ;;
+  chip)
+    [[ $2 == performance || $2 == saving ]] || { usage; exit 1; }
+    conf_set chip "chip $2" && root_apply && echo "chip power: $(chip_now)" ;;
+  optimize)
+    case $2 in speed) channel_auto a speed ;; range) channel_auto any range ;; *) usage; exit 1 ;; esac ;;
+  ssid)
+    [[ $2 ]] || exit 0
+    ((${#2} <= 32)) || { echo "hotspot: SSID can be at most 32 characters" >&2; exit 1; }
+    wifi_set 802-11-wireless.ssid "$2" && echo "SSID is now $2, devices must join the new name" ;;
+  hidden)
+    case $2 in on|yes) v=yes ;; off|no) v=no ;; *) usage; exit 1 ;; esac
+    wifi_set 802-11-wireless.hidden $v && echo "hidden: $v" ;;
+  security)
+    case $2 in mixed) conf_set security ;; wpa3) conf_set security "security wpa3" ;; *) usage; exit 1 ;; esac
+    b=$(wifi band); wifi_set $(sec_args "$b") &&
+      echo "security: $( [[ $b == 6GHz || $2 == wpa3 ]] && echo "WPA3 only" || echo "WPA2 + WPA3, every device can join")" ;;
+  isolate)
+    case $2 in on|yes) v=yes ;; off|no) v=no ;; *) usage; exit 1 ;; esac
+    wifi_set 802-11-wireless.ap-isolation $v && echo "isolation: $v$( [[ $v == yes ]] && echo ", devices only reach the internet")" ;;
+  band)
+    case $2 in
+      5) channel_auto a "$3" ;;
+      2.4) channel_auto bg "$3" ;;
+      6) channel_auto 6GHz "$3" ;;
+      auto) wifi_set 802-11-wireless.channel-width auto 802-11-wireless.channel "" 802-11-wireless.band "" $(sec_args) && echo "band: auto (NetworkManager picks one)" ;;
+      *) usage; exit 1 ;;
+    esac ;;
+  channel)
+    [[ $2 == auto ]] && { channel_auto "" "$3"; exit; }
+    for b in $(wifi band) bg a ''; do [[ $b ]] && rank $b </dev/null | fits "$2" 20 && break; done  # current band first: 6 GHz reuses 1-93
+    [[ $b ]] || { echo "hotspot: channel must be auto or one of these (radar channels 52-144 don't work for a PC hotspot):" \
+      "$(chans | awk '$1 != b {printf "%s%s:", b ? "  " : "", $1; b = $1} {printf " %s", $2}')" >&2; exit 1; }
+    w=$(width_now); rank $b </dev/null | fits "$2" "$w" || w=20
+    set_channel $b "$2" "$w" ;;
+  width)
+    [[ $2 == auto ]] && { channel_auto "" "$3"; exit; }
+    [[ $2 =~ ^(20|40|80)$ ]] || { usage; exit 1; }
+    b=$(wifi band) c=$(wifi channel)
+    [[ $b ]] && ((c)) || { echo "hotspot: band is on auto, pick 2.4 or 5 GHz first" >&2; exit 1; }
+    rank $b </dev/null | fits "$c" "$2" || { echo "hotspot: channel $c can't do $2 MHz (2.4 GHz: 40 MHz on 1-9 only, 80 never; 165: 20 only)" >&2; exit 1; }
+    set_channel $b "$c" "$2" ;;
+  edit) conf_init; ${EDITOR:-nano} "$CONF" && root_apply && echo "applied" ;;
+  apply) apply ;;
+  *) usage; exit 1 ;;
+esac

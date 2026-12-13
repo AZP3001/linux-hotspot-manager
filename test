@@ -1,0 +1,47 @@
+#!/bin/bash
+# Self-check for the hotspot script: auto channel scoring + Ctrl+C during a scan. Changes nothing, no sudo: ~/.hotspot/test
+source "$(dirname "$(realpath "$0")")/hotspot" || exit 1
+# example channel list (what `chans` reads from iw): "band channel dBm"
+chans() {
+  for c in {1..13}; do echo "bg $c 20"; done; for c in 36 40 44 48; do echo "a $c 23"; done
+  for c in 149 153 157 161 165; do echo "a $c 13"; done; for ((c = 1; c <= 93; c += 4)); do echo "6GHz $c 23"; done
+}
+fail=0
+check() { if [[ $2 == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }
+
+check "range: everything free -> 2.4 GHz (reach)" "$(pick any range </dev/null)" "bg 1 20"
+check "range: crowded 2.4 GHz -> 5 GHz" "$(pick any range <<<$'bg 1 20 90\nbg 6 20 90\nbg 11 20 90\nbg 13 20 90')" "a 36 20"
+check "range: 2.4 GHz channel 4 away only leaks" "$(pick bg range <<<$'bg 1 20 60\nbg 9 20 60')" "bg 13 20"
+check "range: busy 36-48 -> 149 despite 13 dBm" "$(pick a range <<<$'a 36 80 70\na 44 80 60')" "a 149 20"
+check "speed: 80 MHz, off a strong neighbour's main channel" "$(pick a speed <<<'a 36 20 80')" "a 40 80"
+check "6 GHz neighbours don't count on 2.4 GHz" "$(pick bg range <<<'6GHz 1 80 90')" "bg 1 20"
+check "6 GHz: a PSC channel devices can find" "$(pick 6GHz speed </dev/null)" "6GHz 5 80"
+check "165 can't do 40 MHz" "$(rank a </dev/null | fits 165 40 && echo yes || echo no)" "no"
+check "149 can do 80 MHz" "$(rank a </dev/null | fits 149 80 && echo yes || echo no)" "yes"
+check "2.4 GHz 40 MHz on 6 (6 + 10)" "$(rank bg </dev/null | fits 6 40 && echo yes || echo no)" "yes"
+check "2.4 GHz 40 MHz not on 13 (no 17; failed live)" "$(rank bg </dev/null | fits 13 40 && echo yes || echo no)" "no"
+check "2.4 GHz range stays 20 MHz" "$(pick bg range </dev/null)" "bg 1 20"
+check "2.4 GHz speed: 40 MHz clear of a neighbour on 1" "$(pick bg speed <<<'bg 1 20 60')" "bg 6 40"
+check "2.4 GHz speed: 40 MHz when the band is free" "$(pick bg speed </dev/null)" "bg 1 40"
+
+# a real phone's numbers: -67 dBm on 2.4 GHz at 20 dBm -> 5 GHz 149 at 13 dBm is too weak, 36 at 23 dBm is ok
+wifi() { echo bg; }; txpower_now() { echo 20; }; name_of() { echo Phone; }
+check "warns before speed mode strands a far device" "$(reach a 13 <<<'02:00:00:00:00:01 -67')" "  Phone: about -83 dBm there, weak: it may drop, range mode reaches it better"
+check "no warning where it still reaches" "$(reach a 23 <<<'02:00:00:00:00:01 -67')" "  Phone: about -73 dBm there"
+
+# a router with 3 SSIDs is one radio; a different router on the same channel stays separate (fake nmcli scan output)
+nmcli() { printf '%s\n' '3C\:A6\:2F\:12\:34\:50:5180 MHz:36:80 MHz:62' '3E\:A6\:2F\:12\:34\:51:5180 MHz:36:80 MHz:60' \
+  '3C\:A6\:2F\:12\:34\:52:5180 MHz:36:80 MHz:61' '98\:9B\:CB\:01\:02\:03:5180 MHz:36:80 MHz:21'; }
+check "extra SSIDs of one router count once" "$(SCAN_SECS=0 scan 2>/dev/null | sort -k4,4n | paste -sd,)" "a 36 80 21,a 36 80 62"
+
+# Ctrl+C while the hotspot is paused for a scan must bring it back (fake nmcli, the real hotspot isn't touched)
+log=$(mktemp)
+nmcli() { echo "nmcli $*" >>"$log"; }
+is_up() { true; }
+scan() { sleep 5; }
+set -m  # own process group, like a terminal job, so Ctrl+C (SIGINT to the group) isn't ignored
+(pause_ap; r=$(scan); resume_ap; echo "kept going" >>"$log") & pid=$!
+sleep 0.5; kill -INT -- -$pid; wait $pid; set +m
+check "Ctrl+C during a scan turns the hotspot back on and stops" "$(grep -c 'con up\|kept going' "$log") $(grep -c 'kept going' "$log")" "1 0"
+rm -f "$log"
+exit $fail
